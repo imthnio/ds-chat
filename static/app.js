@@ -9,6 +9,7 @@
   var enc = new TextEncoder(), dec = new TextDecoder();
 
   UI.themeButton($('theme'));
+  UI.themeButton($('theme-sheet'));  // 聊天时右上角的按钮会隐藏，设置面板里留一个同样的切换
 
   /* ---------- 本地小存储（隐私模式下可能用不了，用不了就只放内存） ---------- */
   var mem = {};
@@ -449,7 +450,14 @@
     if (seen[h.id]) return;
     seen[h.id] = 1;
     var day = UI.fmtDay(h.ts);
-    if (day !== lastDay) { lastDay = day; lastWho = null; var d = document.createElement('p'); d.className = 'u078-day'; d.textContent = day; log.appendChild(d); }
+    if (day !== lastDay) {
+      lastDay = day; lastWho = null;
+      var d = document.createElement('p'); d.className = 'u078-day'; d.textContent = day;
+      // 日期标签要排在末尾那几条系统提示（比如“房间已创建”）的前面
+      var before = null, last = log.lastElementChild;
+      while (last && last.classList.contains('u078-note')) { before = last; last = last.previousElementSibling; }
+      log.insertBefore(d, before);
+    }
     var mine = !!(o && o.s === me), stick = mine || nearBottom();
     var text = o ? o.x : '无法解密这条消息';
     var f = o && fileMeta(o.f);

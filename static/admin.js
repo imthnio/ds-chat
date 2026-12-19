@@ -119,8 +119,8 @@
   function render(storage) {
     var online = rooms.reduce(function (n, r) { return n + r.online; }, 0);
     var timed = rooms.filter(function (r) { return r.destroyAt; }).length;
-    $('stats').innerHTML = '<span>房间 <b>' + rooms.length + '</b></span><span>在线 <b>' + online + '</b> 人</span><span>倒计时中 <b>' + timed + '</b></span>' +
-      (storage ? '<span>文件占用 <b>' + UI.fmtBytes(storage.files) + '</b></span><span>数据库 <b>' + UI.fmtBytes(storage.db) + '</b></span><span>硬盘剩余 <b>' + UI.fmtBytes(storage.freeMb * 1048576) + '</b></span>' : '');
+    $('stats').innerHTML = '<span><span>房间</span><b>' + rooms.length + '</b></span><span><span>在线</span><b>' + online + '<i>人</i></b></span><span><span>倒计时中</span><b>' + timed + '</b></span>' +
+      (storage ? '<span><span>文件占用</span><b>' + UI.fmtBytes(storage.files) + '</b></span><span><span>数据库</span><b>' + UI.fmtBytes(storage.db) + '</b></span><span><span>硬盘剩余</span><b>' + UI.fmtBytes(storage.freeMb * 1048576) + '</b></span>' : '');
     renderPolicy();
     renderCreation();
     var box = $('rooms');
@@ -131,7 +131,7 @@
         '<code>' + UI.esc(r.code) + '</code><div class="room-info">' +
         '<span class="' + (r.online ? 'live' : '') + '">在线 <b>' + r.online + ' / ' + r.limit + '</b></span>' +
         '<span>消息 <b>' + r.messages + '</b></span>' +
-        (r.files ? '<span>文件 <b>' + r.files + ' 个 · ' + UI.fmtBytes(r.fileBytes) + '</b></span>' : '') +
+        (r.files ? '<span>文件 <b>' + r.files + ' 个</b></span><span>大小 <b>' + UI.fmtBytes(r.fileBytes) + '</b></span>' : '') +
         '<span>创建 <b>' + UI.fmtAgo(t - r.created) + '</b></span>' +
         '<span>最近活动 <b>' + UI.fmtAgo(t - r.lastActive) + '</b></span>' +
         timerLabel(r) +
