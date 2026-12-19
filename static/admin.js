@@ -95,6 +95,9 @@
   async function load() {
     try {
       var res = await api('/api/admin/rooms');
+      if (!res.ok || !res.data || !Array.isArray(res.data.rooms) || typeof res.data.now !== 'number') {
+        throw new Error((res.data && res.data.error) || '加载失败');
+      }
       skew = res.data.now - Date.now() / 1000;
       rooms = res.data.rooms;
       policy = res.data.policy || policy;

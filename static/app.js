@@ -272,8 +272,7 @@
   }
   function send(obj) {
     if (!ws || ws.readyState !== 1) return false;
-    ws.send(JSON.stringify(obj));
-    return true;
+    try { ws.send(JSON.stringify(obj)); return true; } catch (e) { return false; }
   }
 
   /* ---------- 页面切换 ---------- */
@@ -620,6 +619,7 @@
     lb.querySelector('img').src = url;
     var close = function () { lb.remove(); document.removeEventListener('keydown', onKey); };
     var onKey = function (e) { if (e.key === 'Escape') close(); };
+    lb._close = close;  // 离开房间时要连键盘监听一起收掉，不能只删元素
     lb.addEventListener('click', function (e) { if (e.target === lb || e.target.tagName === 'IMG' || e.target.closest('.lb-x')) close(); });
     lb.querySelector('.lb-save').addEventListener('click', function (e) { e.stopPropagation(); saveAs(url, f.n); });
     document.addEventListener('keydown', onKey);
@@ -690,9 +690,12 @@
       catch (e) { if (t >= 5) throw new Error('网络断了，上传失败'); await sleep(1000 * (t + 1)); continue; }
       if (r.ok) return (await r.json()).size;
       if (r.status === 409) {
-        var s = -1; try { s = (await r.json()).size; } catch (e) {}
+        // 响应体只能读一次：先读成文字再解析，不然报错信息会被读空
+        var raw = await r.text().catch(function () { return ''; }), s = -1;
+        try { s = JSON.parse(raw).size; } catch (e) {}
         if (s === offset + body.length) return s;  // 这一块其实已经传上去了，只是回应丢了
         if (s === offset && t < 5) { await sleep(1000 * (t + 1)); continue; }  // 上一次重发的还在写：等它写完再看
+        throw new Error(s >= 0 ? '上传中断，请重试' : (raw || '上传失败（409）'));
       }
       throw new Error((await r.text().catch(function () { return ''; })) || '上传失败（' + r.status + '）');
     }
@@ -746,7 +749,7 @@
     Object.keys(blobs).forEach(function (k) { URL.revokeObjectURL(blobs[k]); });
     blobs = {}; uploads = {}; autoQueue = [];
     upQueue = Promise.resolve();
-    document.querySelectorAll('.lightbox').forEach(function (el) { el.remove(); });
+    document.querySelectorAll('.lightbox').forEach(function (el) { if (el._close) el._close(); else el.remove(); });
   }
   $('attach').addEventListener('click', function () { $('file-in').click(); });
   $('file-in').addEventListener('change', function () { if (this.files.length) sendFiles(this.files); this.value = ''; });
@@ -783,7 +786,8 @@
     if (!ws || ws.readyState !== 1) { UI.toast('err', '还没连上，消息没发出去', '连上后再发一次'); return; }
     var payload = { s: me, x: v };
     if (target) { payload.r = target.getAttribute('data-t').slice(0, 140); payload.rw = target.classList.contains('me') ? 'me' : 'them'; }
-    var data = await seal(payload);
+    var data;
+    try { data = await seal(payload); } catch (e) { UI.toast('err', '消息没发出去', '请再试一次'); return; }
     if (!send({ t: 'msg', data: data })) { UI.toast('err', '还没连上，消息没发出去'); return; }
     input.value = ''; sendState(); lastTyping = 0;
     clearReply();

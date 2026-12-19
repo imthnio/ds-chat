@@ -45,18 +45,19 @@ window.UI = (function () {
     root.innerHTML = '<div class="u070-zone" role="region" aria-label="通知" tabindex="-1"><div class="u070-live" aria-live="polite"></div></div>';
     document.body.appendChild(root);
     var zone = root.querySelector('.u070-zone'), live = root.querySelector('.u070-live');
-    var s = toastState = { root: root, zone: zone, live: live, list: [], open: false };
-    var last = performance.now();
-    (function loop(now) {
-      var dt = now - last; last = now;
+    var s = toastState = { root: root, zone: zone, live: live, list: [], open: false, anim: false, last: performance.now() };
+    function loop(now) {
+      var dt = now - s.last; s.last = now;
       if (!s.open) s.list.slice().forEach(function (t, i) {
         if (i > 0 || t.left === Infinity) return;
         t.left -= dt;
         t.el.style.setProperty('--left', Math.max(0, t.left / t.dur).toFixed(3));
         if (t.left <= 0) removeToast(t);
       });
-      requestAnimationFrame(loop);
-    })(last);
+      // 没有提示条时停掉动画循环，别让页面一直空转
+      if (s.list.length || s.open) requestAnimationFrame(loop); else s.anim = false;
+    }
+    s.kick = function () { if (!s.anim) { s.anim = true; s.last = performance.now(); requestAnimationFrame(loop); } };
     zone.addEventListener('focusin', function () { setOpen(true); });
     zone.addEventListener('focusout', function (e) { if (!zone.contains(e.relatedTarget)) setOpen(false); });
     return s;
@@ -101,6 +102,7 @@ window.UI = (function () {
     var t = { el: el, dur: dur || 4500, left: dur || 4500 };
     s.zone.appendChild(el);
     s.list.unshift(t);
+    s.kick();
     void el.offsetWidth;
     el.classList.remove('enter');
     layout();

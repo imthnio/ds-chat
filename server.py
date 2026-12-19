@@ -49,7 +49,9 @@ MAX_POLICY_HOURS = 168  # 全局自动销毁最长一周
 MIN_PEOPLE, MAX_PEOPLE = 2, 7  # 房间人数上限可调的范围，新房间默认 MAX_PEOPLE
 HISTORY = 300          # 进入房间时发回最近多少条
 KEEP = 1000            # 每个房间最多保存多少条
-MAX_CIPHER = 24_000    # 一条密文最长多少字符：输入框上限 4000 个汉字（UTF-8 约 12 KB）+ 引用，base64 后要留够余量
+# 一条密文最长多少字符：输入框上限 4000 个字符，极端情况（全是控制字符时 JSON 转义后每个占 6 个字符）
+# 加密再 base64 约 3.2 万个字符，这里留足余量；WebSocket 单帧上限 64 KB 仍然够用
+MAX_CIPHER = 33_000
 MAX_ROOMS = 20_000
 MAX_BODY = 64 * 1024   # HTTP 请求体和 WebSocket 单条消息的上限
 CHUNK_MAX = 2 * 1024 * 1024  # 上传文件时每一块（已加密）的上限；浏览器每块传 1 MB
@@ -139,11 +141,15 @@ def read_or_create(name, make):
             value = f.read().strip()
         if value:
             return value, False
-    except FileNotFoundError:
+    except OSError:
         pass
     value = make()
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
+        try:
+            os.fchmod(f.fileno(), 0o600)  # 文件如果是以前留下的、权限比较宽，顺手收紧
+        except (AttributeError, OSError):
+            pass
         f.write(value + "\n")
     return value, True
 
@@ -203,7 +209,9 @@ class Response:
 
 
 def json_response(data, status=200):
-    return Response(json.dumps(data, ensure_ascii=False), status, "application/json; charset=utf-8")
+    # 接口数据一律不让浏览器缓存（尤其是管理员登录状态），避免退出登录后还读到旧状态
+    return Response(json.dumps(data, ensure_ascii=False), status, "application/json; charset=utf-8",
+                    {"Cache-Control": "no-store"})
 
 
 SECURITY_HEADERS = {
@@ -561,12 +569,17 @@ class Hub:
                             pass
 
     async def destroy(self, rid, by):
+        # 先把在线名单取出来再删库：后面有 await，期间可能有人用同一段密钥把房间重新建出来，
+        # 不能等到广播完再去弹 online[rid]，否则会把新房间的人一起踢掉
+        members = list(self.online.pop(rid, ()))
         self.db.execute("DELETE FROM rooms WHERE id=?", (rid,))  # 消息和文件记录跟着一起删（ON DELETE CASCADE）
         shutil.rmtree(os.path.join(DATA_DIR, "files", rid), ignore_errors=True)
         self.dirty = True
-        await self.broadcast(rid, {"t": "destroyed", "by": by})
-        for ws in list(self.online.pop(rid, ())):
-            await ws.close(4000, b"destroyed")
+        if members:
+            text = json.dumps({"t": "destroyed", "by": by})
+            await asyncio.gather(*(ws.send_str(text) for ws in members if not ws.closed), return_exceptions=True)
+            for ws in members:
+                await ws.close(4000, b"destroyed")
         log.debug("房间 %s 已销毁（%s）", rid[:6], by)
 
     async def sweep(self):
@@ -588,7 +601,8 @@ class Hub:
             stale = [r for (r,) in self.db.execute(
                 "SELECT id FROM rooms WHERE last_active < ?", (now - IDLE_DAYS * 86400,))]
             for rid in stale:
-                if not self.visible_online(rid):
+                # 隐身查看不更新最后活动时间，但人还在房间里看着，别当没人用把房间删掉
+                if not self.online.get(rid):
                     await self.destroy(rid, "idle")
 
 
@@ -618,9 +632,11 @@ class App:
             if real:
                 return real
         if TRUST_PROXY:
-            fwd = request.headers.get("x-forwarded-for", "")
+            # 取反向代理追加的最后一个地址。客户端自己带的 X-Forwarded-For 会排在前面，
+            # 如果取第一个，谁都能伪造 IP 绕过管理员密码的失败次数限制
+            fwd = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
             if fwd:
-                return fwd.split(",")[0].strip()
+                return fwd[-1]
         return request.remote
 
     def admin_cookie(self):
@@ -630,8 +646,12 @@ class App:
 
     def is_admin(self, request):
         raw = request.cookies.get("dsadmin", "")
-        exp, _, sig = raw.partition(".")
-        if not exp.isdigit() or int(exp) < time.time():
+        exp, sep, sig = raw.partition(".")
+        # 只认纯数字的过期时间和 64 位十六进制签名：离谱的 Cookie（非 ASCII、超长数字）
+        # 会让后面的 int() 或 compare_digest() 抛异常，被人随手构造一个就能刷 500
+        if not sep or not re.match(r"^[0-9]{1,16}$", exp) or not re.match(r"^[0-9a-f]{64}$", sig):
+            return False
+        if int(exp) < time.time():
             return False
         good = hmac.new(self.secret.encode(), exp.encode(), hashlib.sha256).hexdigest()
         return hmac.compare_digest(sig, good)
@@ -642,7 +662,7 @@ class App:
         origin = request.headers.get("origin")
         if not origin:
             return True
-        return urlsplit(origin).netloc == request.host
+        return urlsplit(origin).netloc.lower() == request.host.lower()
 
     def need_admin(self, request):
         if not self.same_origin(request):
@@ -704,7 +724,9 @@ class App:
             recent.append(now)
             self.login_fails[ip] = recent
             if len(self.login_fails) > 10_000:
-                self.login_fails.clear()
+                # 只清掉已经过期的记录，别一股脑全清（全清会把攻击者自己的失败次数也一起抹掉）
+                cutoff = now - 600
+                self.login_fails = {k: v for k, v in self.login_fails.items() if v and v[-1] > cutoff}
             left = 5 - len(recent)
             return json_response({"ok": False, "error": f"密码不对，还能试 {left} 次", "left": left}, 401)
         self.login_fails.pop(ip, None)
@@ -807,8 +829,25 @@ class App:
                     try:
                         keep = await self.files(request, reader, writer) and keep
                     except HTTPError as e:
+                        if request.length:
+                            # 出错时上传的数据还没读掉：先读掉再回错误，不然直接关连接系统会发 RST，
+                            # 浏览器收不到这条中文报错，只会看到“网络断了”
+                            try:
+                                await asyncio.wait_for(self.discard(reader, request.length), 5)
+                            except Exception:
+                                pass
                         writer.write(encode_response(Response(e.text, e.status), keep_alive=False))
                         await asyncio.wait_for(writer.drain(), 30)
+                        return
+                    except (ConnectionError, OSError, asyncio.TimeoutError, asyncio.IncompleteReadError):
+                        return
+                    except Exception:
+                        log.exception("处理 %s %s 出错", request.method, request.path)
+                        writer.write(encode_response(Response("服务器出错了", 500), keep_alive=False))
+                        try:
+                            await asyncio.wait_for(writer.drain(), 30)
+                        except (ConnectionError, OSError, asyncio.TimeoutError):
+                            pass
                         return
                     if not keep:
                         return
@@ -870,7 +909,7 @@ class App:
             body = None
         else:
             body = await asyncio.wait_for(reader.readexactly(length), 15) if length else b""
-        tls = writer.get_extra_info("sslcontext") is not None
+        tls = any(writer.get_extra_info(k) is not None for k in ("sslcontext", "ssl_object", "cipher"))
         request = Request(method.upper(), path, headers, body, remote, tls, url.query)
         request.length = length
         return request
@@ -925,19 +964,26 @@ class App:
             if fid in self.uploading:
                 # 同一个文件已经有一块正在写（比如浏览器超时重发了）：两块同时写会把文件写乱
                 await self.discard(reader, request.length)
+                request.length = 0  # 这块数据已经读掉了，后面再出错不用重复读
                 reply(json_response({"size": size}, 409))
                 return True
             if request.query.get("offset") != str(size):
                 # 位置对不上（比如断线重传）：告诉浏览器从哪接着传。这一块的数据不要了
                 await self.discard(reader, request.length)
+                request.length = 0
                 reply(json_response({"size": size}, 409))
                 return True
             if self.free_mb() < MIN_FREE_MB // 3:
                 raise HTTPError(507, "服务器硬盘空间不够了")
             left = request.length
+            chunk_len = request.length
             self.uploading.add(fid)
             try:
-                with open(path, "r+b") as f:
+                try:
+                    f = open(path, "r+b")
+                except OSError:
+                    raise HTTPError(404, "文件已被清理")
+                with f:
                     f.seek(size)
                     try:
                         while left:
@@ -949,12 +995,13 @@ class App:
                     except BaseException:
                         f.truncate(size)  # 只收到半块：退回去，下次从原位置接着传
                         raise
+                request.length = 0  # 这一块已经完整收下了
             finally:
                 self.uploading.discard(fid)
             if not hub.db.execute("UPDATE files SET size=?, updated=? WHERE id=?",
-                                  (size + request.length, time.time(), fid)).rowcount:
+                                  (size + chunk_len, time.time(), fid)).rowcount:
                 raise HTTPError(404, "文件已被清理")  # 传这一块的时候房间被销毁了
-            reply(json_response({"size": size + request.length}))
+            reply(json_response({"size": size + chunk_len}))
             return True
 
         if len(parts) == 3 and method == "POST" and parts[2] in ("done", "cancel"):
@@ -978,13 +1025,19 @@ class App:
                     writer.write(encode_response(Response("范围不对", 416, headers={"Content-Range": f"bytes */{size}"})))
                     return True
                 status = 206
+            f = None
+            if method == "GET" and size:
+                try:
+                    f = open(path, "rb")  # 先打开文件再回响应头：文件不在了还能正常回 404
+                except OSError:
+                    raise HTTPError(404, "文件已被清理")
             headers = {"Cache-Control": "private, no-store", "Accept-Ranges": "bytes"}
             if status == 206:
                 headers["Content-Range"] = f"bytes {start}-{end}/{size}"
             writer.write(encode_response(Response(b"", status, "application/octet-stream", headers), True,
                                          length=end - start + 1 if size else 0))
-            if method == "GET" and size:
-                with open(path, "rb") as f:
+            if f:
+                try:
                     f.seek(start)
                     left = end - start + 1
                     while left:
@@ -994,6 +1047,8 @@ class App:
                         writer.write(data)
                         left -= len(data)
                         await asyncio.wait_for(writer.drain(), 60)
+                finally:
+                    f.close()
             return True
 
         raise HTTPError(404, "没有这个页面")
@@ -1249,7 +1304,13 @@ async def main():
     sweep = asyncio.ensure_future(sweeper())
     await stop.wait()
     sweep.cancel()
+    try:
+        await sweep  # 等清理任务真正停下来，别在它还碰数据库的时候把连接关了
+    except asyncio.CancelledError:
+        pass
     server.close()
+    if hasattr(server, "wait_closed"):  # Python 3.6 没有 wait_closed
+        await server.wait_closed()
     app.hub.db.close()
     log.info("ds-chat 已停止")
 

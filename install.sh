@@ -97,7 +97,7 @@ need_packages() {
     fi
     python3 -c 'import sys, sqlite3, ssl, asyncio; sys.exit(sys.version_info < (3, 6))' 2>/dev/null \
         || die "Python 版本太旧或缺少 sqlite3 / ssl 模块，需要 Python 3.6 以上。当前：$(python3 --version 2>&1)"
-    PY=$(command -v python3)
+    PY=$(command -v python3) || die "找不到 python3，请先安装 Python 3.6 以上版本"
     echo "    $(python3 --version 2>&1)"
 }
 
@@ -212,15 +212,21 @@ configure() {
         [ -x ~/.acme.sh/acme.sh ] || curl -fsSL https://get.acme.sh | sh >/dev/null 2>&1 || true
         if [ -x ~/.acme.sh/acme.sh ]; then
             svc stop >/dev/null 2>&1 || true
+            # 先把旧证书删掉：申请失败时不能拿上次留下的证书冒充成功，要老实退回自签名证书
+            rm -f "$CONF_DIR/cert.pem" "$CONF_DIR/key.pem"
             if ~/.acme.sh/acme.sh --issue --standalone -d "$DOMAIN" --server letsencrypt --keylength ec-256 >"$TMP/acme.log" 2>&1 \
                 || grep -qi "skip" "$TMP/acme.log"; then
                 local reload
                 if [ $INIT = systemd ]; then reload="systemctl restart $SVC"; else reload="rc-service $SVC restart"; fi
+                reload="chmod 600 $CONF_DIR/key.pem $CONF_DIR/cert.pem; $reload"
                 if [ $RUN_USER != root ]; then reload="chown $RUN_USER $CONF_DIR/cert.pem $CONF_DIR/key.pem; $reload"; fi
-                ~/.acme.sh/acme.sh --install-cert -d "$DOMAIN" --ecc \
+                if ~/.acme.sh/acme.sh --install-cert -d "$DOMAIN" --ecc \
                     --key-file "$CONF_DIR/key.pem" --fullchain-file "$CONF_DIR/cert.pem" \
-                    --reloadcmd "$reload || true" >/dev/null 2>&1 || true
-                if [ -s "$CONF_DIR/cert.pem" ]; then cert_ok=1; echo "    证书已申请，到期前会自动续期"; fi
+                    --reloadcmd "$reload || true" >/dev/null 2>&1 \
+                    && [ -s "$CONF_DIR/cert.pem" ] && [ -s "$CONF_DIR/key.pem" ]; then
+                    cert_ok=1
+                    echo "    证书已申请，到期前会自动续期"
+                fi
             fi
         fi
         if [ -z "$cert_ok" ]; then
@@ -362,22 +368,26 @@ show_info() {
 
 # ---------- 卸载 ----------
 do_uninstall() {
-    local d
-    if [ "$(ask '确定卸载 ds-chat 吗？[y/N] ' n)" != y ]; then echo "    已取消"; return 0; fi
+    local d ans
+    ans=$(ask '确定卸载 ds-chat 吗？[y/N] ' n)
+    case "$ans" in y|Y|yes|YES) ;; *) echo "    已取消"; return 0 ;; esac
     blue "==> 卸载 ds-chat"
     svc stop >/dev/null 2>&1 || true
     svc disable
     rm -f /etc/systemd/system/$SVC.service /etc/init.d/$SVC
     if [ $INIT = systemd ]; then systemctl daemon-reload || true; fi
     rm -rf "$APP_DIR"
-    if [ "$(ask '同时删除全部房间、聊天记录和设置吗？[y/N] ' n)" = y ]; then
+    ans=$(ask '同时删除全部房间、聊天记录和设置吗？[y/N] ' n)
+    case "$ans" in y|Y|yes|YES)
         d=$(conf_get DOMAIN)
         if [ -n "$d" ] && [ -x ~/.acme.sh/acme.sh ]; then ~/.acme.sh/acme.sh --remove -d "$d" --ecc >/dev/null 2>&1 || true; fi
         rm -rf "$DATA_DIR" "$CONF_DIR"
         echo "    聊天记录和设置已删除"
-    else
+        ;;
+    *)
         echo "    聊天记录保留在 $DATA_DIR，设置保留在 $CONF_DIR，以后重新安装会接着用"
-    fi
+        ;;
+    esac
     green "==> 已卸载"
 }
 

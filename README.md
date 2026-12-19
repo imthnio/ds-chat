@@ -78,7 +78,7 @@ curl -fsSL https://raw.githubusercontent.com/imthnio/ds-chat/main/install.sh | b
 | `CERT_FILE` / `KEY_FILE` | 无 | 证书和私钥，都设了就直接用 HTTPS |
 | `ADMIN_PASSWORD` | 自动生成 | 管理员密码（不设就保存在 `data/admin_password.txt`） |
 | `DATA_DIR` | `./data` | 数据放哪 |
-| `TRUST_PROXY` | 关 | 放在 nginx 等反向代理后面时设 `1` |
+| `TRUST_PROXY` | 关 | 放在 nginx 等反向代理后面时设 `1`（取 `X-Forwarded-For` 最后一个地址作为访问者 IP） |
 | `CLOUDFLARE` | 关 | 挂在 Cloudflare 后面时设 `1`，读取访问者真实 IP |
 | `ROOM_IDLE_DAYS` | `30` | 多少天没人进出的房间自动清掉，`0` = 永不 |
 | `MAX_CONN` | `200` | 同时最多多少个连接 |
